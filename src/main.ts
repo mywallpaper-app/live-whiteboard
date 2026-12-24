@@ -393,7 +393,10 @@ function flushStrokePulses(): void {
     size: item.size,
     gradient: item.gradient,
     ephemeral: item.ephemeral,
-    pts: item.pts,
+    p1: item.pts.slice(0, 64),
+    p2: item.pts.slice(64, 128),
+    p3: item.pts.slice(128, 192),
+    p4: item.pts.slice(192, 256),
   })
   if (strokePulseQueue.length > 0 && strokePulseTimer === null) {
     strokePulseTimer = window.setTimeout(() => {
@@ -832,7 +835,9 @@ const stopRoomStroke = mw.room.onPulse('stroke', (pkt) => {
   const size = Math.round(num(pkt.values.size, 5, 1, 28))
   const grad = bool(pkt.values.gradient, false)
   const ephemeralSec = Math.round(num(pkt.values.ephemeral, options.ephemeralSeconds, 0, 60))
-  const ptsRaw = typeof pkt.values.pts === 'string' ? pkt.values.pts : ''
+  const ptsRaw = [pkt.values.p1, pkt.values.p2, pkt.values.p3, pkt.values.p4]
+    .map((v) => (typeof v === 'string' ? v : ''))
+    .join('')
   const decoded = decodePoints(ptsRaw)
   if (strokeId <= 0 || decoded.length === 0) return
 

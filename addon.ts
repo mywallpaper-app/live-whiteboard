@@ -41,7 +41,10 @@ export default defineAddon({
           size: { type: 'i32', min: 1, max: 28 },
           gradient: { type: 'bool' },
           ephemeral: { type: 'i32', min: 0, max: 60 },
-          pts: { type: 'shortText', maxBytes: 240 },
+          p1: { type: 'shortText', maxBytes: 64 },
+          p2: { type: 'shortText', maxBytes: 64 },
+          p3: { type: 'shortText', maxBytes: 64 },
+          p4: { type: 'shortText', maxBytes: 64 },
         },
       },
       action: {
