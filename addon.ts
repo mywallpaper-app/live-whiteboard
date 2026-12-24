@@ -55,7 +55,7 @@ export default defineAddon({
     },
   },
   commands: {
-    'board.toggleDraw': { input: empty, output: empty, example: {}, action: 'cmdToggleDraw' },
+    'board.toggle': { input: empty, output: empty, example: {}, action: 'cmdToggleDraw' },
     'board.undo': { input: empty, output: empty, example: {}, action: 'cmdUndo' },
     'board.redo': { input: empty, output: empty, example: {}, action: 'cmdRedo' },
     'board.clear': { input: empty, output: empty, example: {}, action: 'cmdClear' },

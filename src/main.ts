@@ -959,7 +959,7 @@ function applySettings(nextSettings: Settings): void {
   mw.redraw()
 }
 
-const stopCmdToggle = mw.onCommand('board.toggleDraw', () => {
+const stopCmdToggle = mw.onCommand('board.toggle', () => {
   setDrawMode(!drawMode)
   return {}
 })
