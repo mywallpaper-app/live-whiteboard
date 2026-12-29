@@ -6,6 +6,7 @@ const TOOL_MODES = ['neon', 'ink', 'highlighter', 'eraser']
 
 export default defineAddon({
   id: 'rayandu924/live-whiteboard',
+  madeWithAi: true,
   systems: ['windows', 'linux'],
   places: ['layer', 'desktop', 'overlay'],
   access: { switches: [] },
