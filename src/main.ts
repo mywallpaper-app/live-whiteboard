@@ -105,11 +105,27 @@ const remoteLiveStrokes = new Map<string, Stroke>()
 const remoteStrokeChunks = new Map<
   string,
   {
+    owner: string
+    createdAt: number
     stroke: Stroke
-    receivedSeqs: Set<number>
+    chunksBySeq: Map<number, ReturnType<typeof decodePoints>>
   }
 >()
+const REMOTE_CHUNKS_MAX_PER_PEER = 8
+const REMOTE_CHUNKS_TTL_MS = 15_000
 const remotePeerLastPos = new Map<string, { x: number; y: number; at: number; speed: number }>()
+
+function isKnownRoomPeer(peerId: string): boolean {
+  return mw.room.peers.some((p) => p.id === peerId)
+}
+
+function pruneStaleRemoteChunks(nowMs: number): void {
+  for (const [key, entry] of remoteStrokeChunks) {
+    if (nowMs - entry.createdAt > REMOTE_CHUNKS_TTL_MS) {
+      remoteStrokeChunks.delete(key)
+    }
+  }
+}
 
 // Outbound Room Queues (respecting channel rate limits cleanly)
 interface QueuedStrokePulse {
@@ -756,7 +772,8 @@ const stopRoomPeers = mw.room.onPeers((peers: readonly RoomPeerInfo[], status) =
 })
 
 const stopRoomCursor = mw.room.onState('cursor', (pkt) => {
-  if (!mw.room.active || mw.room.paused) return
+  if (!mw.room.active || mw.room.paused || !isKnownRoomPeer(pkt.peer)) return
+  wakeFrameLoop()
   presence.onRemoteCursor(pkt.peer, pkt.values)
 
   const x = clamp01(num(pkt.values.x, 0.5, 0, 1))
@@ -826,7 +843,9 @@ const stopRoomCursor = mw.room.onState('cursor', (pkt) => {
 })
 
 const stopRoomStroke = mw.room.onPulse('stroke', (pkt) => {
-  if (!mw.room.active || mw.room.paused) return
+  if (!mw.room.active || mw.room.paused || !isKnownRoomPeer(pkt.peer)) return
+  const nowMs = performance.now()
+  pruneStaleRemoteChunks(nowMs)
   const strokeId = Math.round(num(pkt.values.strokeId, 0, 0, 1000000))
   const seq = Math.round(num(pkt.values.seq, 0, 0, 512))
   const done = bool(pkt.values.done, true)
@@ -844,8 +863,15 @@ const stopRoomStroke = mw.room.onPulse('stroke', (pkt) => {
   const key = `${pkt.peer}:${strokeId}`
   let assembly = remoteStrokeChunks.get(key)
   if (!assembly) {
+    let peerAssemblies = 0
+    for (const entry of remoteStrokeChunks.values()) {
+      if (entry.owner === pkt.peer) peerAssemblies += 1
+    }
+    if (peerAssemblies >= REMOTE_CHUNKS_MAX_PER_PEER) return
     const ttlMs = ephemeralSec > 0 ? ephemeralSec * 1000 : 0
     assembly = {
+      owner: pkt.peer,
+      createdAt: nowMs,
       stroke: {
         id: key,
         numericId: strokeId,
@@ -854,32 +880,37 @@ const stopRoomStroke = mw.room.onPulse('stroke', (pkt) => {
         color,
         useGradient: grad,
         size,
-        bornAt: ttlMs > 0 ? performance.now() : null,
+        bornAt: ttlMs > 0 ? nowMs : null,
         ttlMs,
         points: [],
       },
-      receivedSeqs: new Set<number>(),
+      chunksBySeq: new Map(),
     }
     remoteStrokeChunks.set(key, assembly)
   }
 
-  if (!assembly.receivedSeqs.has(seq)) {
-    assembly.receivedSeqs.add(seq)
-    for (const pt of decoded) {
-      if (assembly.stroke.points.length < MAX_POINTS_PER_STROKE) {
-        assembly.stroke.points.push(pt)
-      }
-    }
+  if (!assembly.chunksBySeq.has(seq) && assembly.chunksBySeq.size < 64) {
+    assembly.chunksBySeq.set(seq, decoded)
   }
 
   if (done) {
     remoteStrokeChunks.delete(key)
+    const orderedSeqs = [...assembly.chunksBySeq.keys()].sort((a, b) => a - b)
+    for (const s of orderedSeqs) {
+      const pts = assembly.chunksBySeq.get(s)
+      if (!pts) continue
+      for (const pt of pts) {
+        if (assembly.stroke.points.length < MAX_POINTS_PER_STROKE) {
+          assembly.stroke.points.push(pt)
+        }
+      }
+    }
     const live = remoteLiveStrokes.get(pkt.peer)
     if (live && live.id === key) {
       remoteLiveStrokes.delete(pkt.peer)
     }
     if (assembly.stroke.ttlMs > 0) {
-      assembly.stroke.bornAt = performance.now()
+      assembly.stroke.bornAt = nowMs
     }
     const existingIdx = strokes.findIndex((s) => s.id === key)
     if (existingIdx !== -1) {
@@ -896,34 +927,43 @@ const stopRoomStroke = mw.room.onPulse('stroke', (pkt) => {
     if (assembly.stroke.ttlMs === 0 && options.ephemeralSeconds === 0) {
       scheduleSave()
     }
+    wakeFrameLoop()
     mw.redraw()
   }
 })
 
 const stopRoomAction = mw.room.onPulse('action', (pkt) => {
-  if (!mw.room.active || mw.room.paused) return
+  if (!mw.room.active || mw.room.paused || !isKnownRoomPeer(pkt.peer)) return
   const kind = oneOf(pkt.values.kind, ['undo', 'erase', 'clear'] as const, 'undo')
   const strokeId = Math.round(num(pkt.values.strokeId, 0, 0, 1000000))
   const now = performance.now()
 
   if (kind === 'clear') {
-    strokes.length = 0
-    remoteLiveStrokes.clear()
-    remoteStrokeChunks.clear()
-    renderer.clearCache()
-    ui.sync(dockState())
-    scheduleSave()
-    mw.redraw()
+    // Only clear strokes authored by this remote peer; never destroy local persisted artwork!
+    let removedAny = false
+    for (let i = strokes.length - 1; i >= 0; i -= 1) {
+      if (strokes[i]?.owner === pkt.peer) {
+        const [removed] = strokes.splice(i, 1)
+        if (removed) renderer.invalidateStroke(removed.id)
+        removedAny = true
+      }
+    }
+    remoteLiveStrokes.delete(pkt.peer)
+    for (const [k, entry] of remoteStrokeChunks) {
+      if (entry.owner === pkt.peer) remoteStrokeChunks.delete(k)
+    }
+    if (removedAny) {
+      ui.sync(dockState())
+      wakeFrameLoop()
+      mw.redraw()
+    }
     return
   }
 
   if (strokeId > 0) {
-    // Match either peer's own stroke (undo) or any matching numeric strokeId (erase)
+    // Enforce strict owner isolation: a peer may only undo or erase its own strokes.
     const exactId = `${pkt.peer}:${strokeId}`
-    let idx = strokes.findIndex((s) => s.id === exactId)
-    if (idx === -1 && kind === 'erase') {
-      idx = strokes.findIndex((s) => s.numericId === strokeId)
-    }
+    const idx = strokes.findIndex((s) => s.id === exactId && s.owner === pkt.peer)
     if (idx !== -1) {
       const [removed] = strokes.splice(idx, 1)
       if (removed) {
@@ -931,7 +971,7 @@ const stopRoomAction = mw.room.onPulse('action', (pkt) => {
         renderer.invalidateStroke(removed.id)
       }
       ui.sync(dockState())
-      scheduleSave()
+      wakeFrameLoop()
       mw.redraw()
     }
   }
@@ -941,6 +981,9 @@ const stopRoomLeft = mw.room.onPeerLeft((peerId) => {
   presence.removePeer(peerId)
   promoteRemoteLiveStroke(peerId)
   remotePeerLastPos.delete(peerId)
+  for (const [k, entry] of remoteStrokeChunks) {
+    if (entry.owner === peerId) remoteStrokeChunks.delete(k)
+  }
   ui.setRoomPeers(mw.room.active, mw.room.paused, mw.room.peers)
   mw.redraw()
 })
@@ -1063,10 +1106,20 @@ const stopSurroundings = mw.onSurroundings(() => {
 })
 const stopSuspend = mw.onSuspend(() => {
   finishLocalStroke()
+  if (cursorTimer !== null) {
+    window.clearTimeout(cursorTimer)
+    cursorTimer = null
+  }
+  if (strokePulseTimer !== null) {
+    window.clearTimeout(strokePulseTimer)
+    strokePulseTimer = null
+  }
+  stopIdleFrame()
 })
 const stopResume = mw.onResume(() => {
   presence.resetClock()
   renderer.markDirty()
+  wakeFrameLoop()
   mw.redraw()
 })
 
@@ -1078,8 +1131,18 @@ if (mw.room.peers.length > 0 || mw.room.active) {
 void hydrateFromStorage()
 resize()
 
-const stopFrame = mw.onFrame(() => {
-  const now = performance.now()
+// Demand-driven frame loop (0% idle CPU/GPU when locked & still; 60 FPS during active drawing/animations).
+let stopFrame: (() => void) | null = null
+let activeUntilMs = performance.now() + 2500
+
+function stopIdleFrame(): void {
+  if (stopFrame !== null) {
+    stopFrame()
+    stopFrame = null
+  }
+}
+
+function renderOnce(now: number): void {
   const expired = renderer.draw(strokes, remoteLiveStrokes, activeStroke, now)
   if (expired) {
     ui.sync(dockState())
@@ -1088,7 +1151,36 @@ const stopFrame = mw.onFrame(() => {
   ui.updateAutoHide(now, activeStroke !== null)
   syncCatchRegions(now)
   mw.ready()
+}
+
+function hasOngoingAnimation(now: number): boolean {
+  if (activeStroke !== null || remoteLiveStrokes.size > 0) return true
+  if (strokes.some((s) => s.ttlMs > 0)) return true
+  return now < activeUntilMs
+}
+
+function wakeFrameLoop(durationMs = 2500): void {
+  if (disposed || !mw.running()) return
+  activeUntilMs = Math.max(activeUntilMs, performance.now() + durationMs)
+  if (stopFrame === null) {
+    stopFrame = mw.onFrame(() => {
+      const now = performance.now()
+      renderOnce(now)
+      if (!hasOngoingAnimation(now)) {
+        stopIdleFrame()
+      }
+    }, { maxFps: 60 })
+  }
+}
+
+const stopDraw = mw.onDraw(() => {
+  renderOnce(performance.now())
 })
+canvas.addEventListener('pointerdown', () => wakeFrameLoop(4000), { passive: true })
+window.addEventListener('pointermove', () => {
+  if (activeStroke !== null) wakeFrameLoop(3000)
+}, { passive: true })
+wakeFrameLoop(1500)
 
 mw.onDispose(() => {
   scheduleSave(true)
@@ -1105,7 +1197,8 @@ mw.onDispose(() => {
     window.clearTimeout(strokePulseTimer)
     strokePulseTimer = null
   }
-  stopFrame()
+  stopIdleFrame()
+  stopDraw()
   stopSpan()
   stopSettings()
   stopSurroundings()
