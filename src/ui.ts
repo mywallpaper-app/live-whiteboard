@@ -1,4 +1,4 @@
-import type { Gradient, Rect, RoomPeerInfo } from '@mywallpaper/sdk'
+import { sanitizeAvatarUrl, type Gradient, type Rect, type RoomPeerInfo } from '@mywallpaper/sdk'
 import { gradientToCss, normalizeHex6 } from './gradient.ts'
 import type { UiStrings } from './i18n.ts'
 import type { ToolMode } from './types.ts'
@@ -415,9 +415,10 @@ export class StudioDockUi {
         badge.className = 'wb-mini-av'
         badge.style.background = normalizeHex6(peer.color, '#7b61ff')
         badge.title = peer.handle
-        if (peer.avatarUrl) {
+        const safeAvatar = sanitizeAvatarUrl(peer.avatarUrl)
+        if (safeAvatar) {
           const img = document.createElement('img')
-          img.src = peer.avatarUrl
+          img.src = safeAvatar
           img.alt = peer.handle
           img.referrerPolicy = 'no-referrer'
           img.onerror = () => {

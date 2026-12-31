@@ -1,4 +1,4 @@
-import type { InterpolatedPoint, PeerInterpolator, RoomPeerInfo, RoomValue } from '@mywallpaper/sdk'
+import { sanitizeAvatarUrl, type InterpolatedPoint, type PeerInterpolator, type RoomPeerInfo, type RoomValue } from '@mywallpaper/sdk'
 import { hexToRgb, mixToWhite, normalizeHex6, rgbCss } from './gradient.ts'
 
 const MAX_PEERS = 6
@@ -95,7 +95,8 @@ export class PeerPresenceOverlay {
   onPeersChanged(peers: readonly RoomPeerInfo[], active: boolean, paused: boolean): void {
     for (let i = 0; i < peers.length; i++) {
       const p = peers[i]!
-      if (p.avatarUrl) this.prefetchAvatar(p.avatarUrl)
+      const safe = sanitizeAvatarUrl(p.avatarUrl)
+      if (safe) this.prefetchAvatar(safe)
     }
     if (!active || paused) {
       this.clear()
@@ -392,7 +393,9 @@ export class PeerPresenceOverlay {
     ctx.restore()
   }
 
-  private prefetchAvatar(url: string): AvatarEntry {
+  private prefetchAvatar(rawUrl: string): AvatarEntry | undefined {
+    const url = sanitizeAvatarUrl(rawUrl)
+    if (!url) return undefined
     const existing = this.avatars.get(url)
     if (existing) return existing
     const img = new Image()
